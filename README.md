@@ -11,7 +11,7 @@
 
 ## 핵심 성능 향상 요약
 
-**테스트 환경:** RTX 3090 24GB (`sm_86`) + 8C/16T CPU + Windows 11 + CUDA 12.6  
+**테스트 환경:** RTX 3090 24GB (`sm_86`) + 8C/16T CPU (Ryzen 7 9800X3D) + Windows 11 + CUDA 12.6  
 **모델 및 옵션:** `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS_DENSE` (`--kv k8v4 --max-context 131072 --spec 4 --spec-min-p 0.5 --expert-cache auto --expert-cache-per-layer`)
 
 - **평균 디코드 속도 최대 +27.3% 향상:** `97.29 → 123.85 tok/s` (피크 **`146.32 tok/s`**)
