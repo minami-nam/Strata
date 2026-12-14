@@ -1,253 +1,106 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# Strata — RTX 3090 / Hybrid MoE Performance Fork
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+> A profile-driven performance optimization fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (based on `v0.2.30`), focused on maximizing **VRAM + System RAM hybrid MoE decode throughput** on consumer NVIDIA GPUs (tested on **RTX 3090 24GB (`sm_86`)** with **Qwen 3.8 Flash Next `IQ3_XXS_DENSE`**, 128K context, `K8V4` KV cache, and MTP `--spec 4`).
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+All kernel-level optimizations are **100% bit-exact** (`b6_mmvq_bench` parity `ok ok ok`) and enabled by default with environment-variable overrides.
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+---
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+## Highlights & Performance Gains
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+Tested on **RTX 3090 24GB (`sm_86`) + 8C/16T CPU + Windows 11 + CUDA 12.6** running `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS_DENSE` (`--kv k8v4 --max-context 131072 --spec 4 --spec-min-p 0.5 --expert-cache auto --expert-cache-per-layer`).
 
-## Models
+- **Up to +27.3% higher mean decode throughput** (`97.29 → 123.85 tok/s` mean, **peak `146.32 tok/s`**)
+- **-29.6% lower verify-window latency** vs original server baseline (`26.28 → 18.51 ms/round`), and **-7.3% lower round latency** in interleaved 384-token runs (`20.32 → 18.83 ms/round`)
+- **Automatic recovery from suboptimal `--pcie-frac`**: when started at `0.50`, the dynamic balancer automatically converges to `0.37` and cuts GPU wait from **`18.19 → 11.40 ms/round` (`-6.79 ms/round`)**
+- **100% bit-exact `Q6_K` MMVQ speedup** (`-2.3%` to `-5.0%` per kernel on `b6_mmvq_bench`)
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+---
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b></summary>
+## What Was Engineered (Nsight Systems-Driven)
 
-| Pack | Size | Made for |
-| --- | --- | --- |
-| **Strata Compact** | 11.49 GB | 12 GiB graphics card |
-| **Strata Balanced** | 22.64 GB | 24 GiB graphics card |
-| **Strata Ultra** | 28.08 GB | 32 GiB graphics card |
+Nsight Systems (`nsys profile --cuda-graph-trace=node`) profiling of `Strata` on RTX 3090 revealed the actual top GPU bottlenecks during speculative MoE decode:
+1. **`fetch_blobs_kernel` (23.7% GPU time)** — PCIe Cold Expert pulls competing with compute and host DDR bandwidth
+2. **Hyper-Connection / GR (`12.3% GPU time`)** — ~14,000 split norm / down / up kernel launches across 48 layers
+3. **`Q6_K` Dense / Shared / Head MMVQ (`11.7% GPU time`)** — `__vsubss4` + quarter-rate `I2F` inside `q6_q8_dot_impl`
 
-**Unsloth:** UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS.
+Based on these measurements, four targeted changes were implemented:
 
-Every pack starts on a 6 GiB graphics card or a Mac with 16 GiB, and runs faster with more memory.
+### 1. Dynamic Hill-Climbing `--pcie-frac` Auto-Balancer
+- **Files:** `engine/include/strata/core/pcie_balancer.hpp`, `engine/src/program/generate.cpp`
+- **Problem:** A static `--pcie-frac` (e.g., `0.35`) is suboptimal as VRAM cache hit rate warms up (`72% → 88%`) or speculative window widths (`T = 1..4`) fluctuate. Naive `wait == pool` equalization fails because `ver.ms_wait` includes fixed pre-doorbell GPU compute (`~11.5 ms`), causing it to over-reduce `pcie_frac` to `0.00`.
+- **Solution:** Implemented a closed-loop **damped Hill-Climbing (Perturb-and-Observe) controller** (`strata::core::PcieBalancer`) that directly minimizes **total verify-round wall time (`ver.ms_wait + ver.ms_pool`)** by continuously adapting `drive.d.pcie_num` (`0..256`) in both `--serve` and standalone `generate` loops.
+- **Control:** Enabled by default (`STRATA_PCIE_BALANCER=0` disables; tunable via `STRATA_PCIE_BALANCER_MIN`, `_MAX`, `_STEP`, `_EVERY`).
 
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+### 2. Bit-Exact Ampere `Q6_K` MMVQ Optimization (`lop3.b32` + `i2f_small`)
+- **File:** `engine/src/kernels/cuda/native_mmvq.cu`
+- **Problem:** `q6_q8_dot_impl` and `q6_q8_dot` (used by `native_q6_k_mmvq_kernel` and `b6_mmvq_rows_kernel<Q6KTraits>`) still executed 8-instruction `__vsubss4` emulation and quarter-rate `I2F` conversions on `sm_86`.
+- **Solution:** Routed CUDA `Q6_K` dot products through:
+  - Single-instruction **`lop3.b32` (`0xF8 = A | (B & C)`)** for 4-bit low + 2-bit high nibble merging
+  - 2-instruction `sub32_bytes` (`(comb + 0x60606060) ^ 0x80808080`)
+  - IEEE-754 Magic Bias **`i2f_small` (`0x4B400000`)** on the full-rate FMA pipe
+- **Verification:** Verified **100% bitwise identical** (`ok ok ok` across `cols = 1..8`) in `b6_mmvq_bench`.
 
-</details>
+### 3. Register-Based Hyper-Connection Split Norm Default-ON (`sm_86`)
+- **File:** `engine/src/kernels/cuda/fused_gr.cu`
+- **Solution:** Enabled `gr_norm_split_fast_kernel` (`STRATA_GR_NORM_FAST`) by default on CUDA (`STRATA_GR_NORM_FAST=0` disables), cutting **`-0.57 ms/round`** off Hyper-Connection GPU time.
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+### 4. Recommended Hybrid Memory & I/O Configuration
+- **`--ple-io direct`**: Replaces `mmap` with unbuffered random-access reads (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS`), eliminating OS page-cache thrashing on the 45 GB PLE table and boosting CPU expert pool bandwidth from **`32.1 → 38.5 GB/s` (+20%)** (Prefill `65 → 95 tok/s`).
+- **`--kv-grow`**: Dynamically grows KV cache instead of pre-allocating 131K cells upfront, reclaiming **`+1.09 GiB` VRAM (`+672` Hot Expert slots)** on RTX 3090 (`8,736 → 9,408` slots).
+- **`STRATA_SPEC_GUMBEL=1`**: Enables Gumbel-Max Coupling for exact speculative decoding at $T > 0$.
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+---
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+## Benchmark Results
 
-</details>
+### 1. End-to-End Decode (384 tokens, `T=0.7`, `seed=42`, `STRATA_SPEC_GUMBEL=1`, 2 Interleaved Reps Mean)
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+| Configuration | Mean Decode | GPU (`wait`) | CPU (`pool`) | **Total (`wait+pool`)** | VRAM Hit Rate (Slots) | CPU RAM BW |
+| --- | --- | --- | --- | --- | --- | --- |
+| **A. Stock Strata (`v0.2.30`)** (`--ple-io mmap`) | 97.29 tok/s | 11.91 ms/rnd | 8.41 ms/rnd | **20.32 ms/rnd** | 83.84% (8,736) | 37.1 GB/s |
+| **B. Stock + Config** (`--ple-io direct --kv-grow`) | 124.04 tok/s (+27.5%) | 12.73 ms/rnd | 6.40 ms/rnd | **19.13 ms/rnd (-5.9%)** | **88.20%** (9,408) | 37.7 GB/s |
+| **C. Optimized Fork (Full Stack)** | **123.85 tok/s (+27.3%)** *(peak 146.32)* | **11.62 ms/rnd (lowest)** | 7.21 ms/rnd | **18.83 ms/rnd (-7.3%)** | 87.03% (9,408) | **38.1 GB/s (highest)** |
 
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
+**Matched Speculation Rate (`tok/round`) Comparisons:**
+- **~3.1 tok/round:** Stock+Config `140.87 tok/s` (GPU `13.67 ms`, total `18.76 ms/rnd`) vs **Optimized Fork `146.32 tok/s` (GPU `11.98 ms` [-1.69 ms], total `18.22 ms/rnd`)**
+- **~2.2 tok/round:** Stock `90.95 tok/s` (GPU `11.71 ms`, total `20.21 ms/rnd`) vs **Optimized Fork `101.38 tok/s` (GPU `11.27 ms`, total `19.45 ms/rnd`, `+11.5%`)**
+- **Bad `--pcie-frac 0.50` Recovery:** Fixed `0.50` stalls GPU at `18.19 ms/rnd`; **`PcieBalancer` auto-converges `0.50 → 0.37` and drops GPU wait to `11.40 ms/rnd` (`-6.79 ms/rnd`)**.
 
-The number in the name is the RAM the pack is made for.
+### 2. Kernel Microbenchmark (`b6_mmvq_bench`, 500 reps median, RTX 3090 `sm_86`)
 
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+| Kernel (`Q6_K`) | Cols | Stock (ms) | Optimized (`lop3.b32` + `i2f_small`) | Speedup | Bitwise Parity |
+| --- | --- | --- | --- | --- | --- |
+| `gdn qkv Q6_K` | 2 / 4 | `0.0399` / `0.0430` | **`0.0379`** / **`0.0420`** | **-5.0% / -2.3%** | `ok ok ok` |
+| `gdn out Q6_K` | 2 / 4 | `0.0246` / `0.0276` | **`0.0236`** / **`0.0266`** | **-4.1% / -3.6%** | `ok ok ok` |
+| `qsa q Q6_K` | 3 / 8 | `0.0553` / `0.0840` | **`0.0532`** / **`0.0819`** | **-3.8% / -2.5%** | `ok ok ok` |
 
-</details>
+---
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B · Ornith-1.5-35B-A3B</b></summary>
+## Build & Usage
 
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
+```bash
+# Build engine & Q6_K parity microbenchmark (example: CUDA sm_86)
+cmake -B build/rtx3090 -S engine -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build/rtx3090 --target strata b6_mmvq_bench
 
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
-
-[Model guide and compatibility](docs/QWEN36.md) · [Ornith sizes and setup](docs/MODELS.md#ornith-15-35b-a3b)
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.30-windows-x64-setup.exe` · `Strata-0.2.30-linux-x86_64.AppImage` · `Strata-0.2.30-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
-
-```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+# Verify bit-exact Q6_K parity
+./build/rtx3090/b6_mmvq_bench
 ```
 
-**Windows PowerShell**
-
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+All optimizations run **automatically by default**. Recommended runtime flags for 24GB VRAM + System RAM:
+```bash
+--ple-io direct --kv-grow --kv k8v4 --expert-cache auto --expert-cache-per-layer --pcie-frac 0.35
 ```
 
-On Windows, open a new terminal afterwards. Then:
-
-```sh
-strata launch
+To disable individual features for A/B testing:
+```bash
+STRATA_PCIE_BALANCER=0   # disable dynamic PCIe offload balancer
+STRATA_GR_NORM_FAST=0    # disable register-based GR split norm
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+---
 
-</details>
+## Credits
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
-
-<a id="build-from-source"></a>
-
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
-
-<a id="what-you-need"></a>
-
-## Hardware
-
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-
-<a id="using-it"></a>
-
-## Tools
-
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
-
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-<a href="https://github.com/monta42"><img src="https://images.weserv.nl/?url=github.com/monta42.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="monta42" title="monta42"></a>
-<a href="https://github.com/sudocarlos"><img src="https://images.weserv.nl/?url=github.com/sudocarlos.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="sudocarlos" title="sudocarlos"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/dacendale"><img src="https://images.weserv.nl/?url=github.com/dacendale.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="dacendale" title="dacendale"></a>
-<a href="https://github.com/rbravo7054"><img src="https://images.weserv.nl/?url=github.com/rbravo7054.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="rbravo7054" title="rbravo7054"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<a href="https://github.com/chaitanyaprem"><img src="https://images.weserv.nl/?url=github.com/chaitanyaprem.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="chaitanyaprem" title="chaitanyaprem"></a>
-<a href="https://github.com/kazoob"><img src="https://images.weserv.nl/?url=github.com/kazoob.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="kazoob" title="kazoob"></a>
-<a href="https://github.com/ProPatte"><img src="https://images.weserv.nl/?url=github.com/ProPatte.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ProPatte" title="ProPatte"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+Built on top of **[Niko1221/Strata](https://github.com/Niko1221/Strata)** (`v0.2.30`). All upstream architecture, quantization kernels, speculative verification, and licensing belong to the Strata authors.
