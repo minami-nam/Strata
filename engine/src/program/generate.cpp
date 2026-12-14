@@ -112,6 +112,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
+#include "strata/core/pcie_balancer.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/gated_proposal.hpp"
@@ -16240,6 +16241,8 @@ int main(int argc, char** argv) {
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident && live_gpu_slots > 0)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         PcieAuto pcie_auto;
+        strata::core::PcieBalancer pcie_bal;
+        pcie_bal.init(o.pcie_frac >= 0.0 ? o.pcie_frac : 0.35, ver.ms_wait, ver.ms_pool);
         if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
 #if defined(STRATA_HAVE_Q4S)
@@ -23949,6 +23952,7 @@ int main(int argc, char** argv) {
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
             const int64_t offload0 = drive.d.offload_entries;   // #588
             pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);   // the prompt's windows are not the decode's
+            pcie_bal.reset_marks(ver.ms_wait, ver.ms_pool);
             if (cancelled) finish = nf_hit ? "nonfinite" : "cancel";
             // ======== --pipeline-windows 2: the decode windows with the two cards overlapped ========
             // Stage 0 (the first card) runs window K+1 while stage 1 verifies window K, on the guess that K is accepted
@@ -25367,6 +25371,11 @@ int main(int argc, char** argv) {
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
+                if (const int bn = pcie_bal.step(ver.ms_wait, ver.ms_pool); bn >= 0) {
+                    drive.d.pcie_num = bn;
+                    split_drive.pcie_num[0] = bn;
+                    split_drive_b.pcie_num[0] = bn;
+                }
                 if (adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
                     adapt_thr.join();
@@ -27492,6 +27501,8 @@ int main(int argc, char** argv) {
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+        strata::core::PcieBalancer pcie_bal;
+        pcie_bal.init(drive.d.pcie_num / 256.0, ver.ms_wait, ver.ms_pool);
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
             bool dfr_lookup = false;
@@ -27709,6 +27720,8 @@ int main(int argc, char** argv) {
                              drive.d.fail ? drive.d.fail : "(no message)");
                 return 1;
             }
+            if (const int bn = pcie_bal.step(ver.ms_wait, ver.ms_pool); bn >= 0)
+                drive.d.pcie_num = bn;
             if (hashes != nullptr) {   // FNV-1a over the window's final residual rows (a test path: a plain copy)
                 const size_t n_floats = (size_t) T * (size_t) (g.hc * g.n_embd);
                 hash_rows.resize(n_floats);
@@ -27954,6 +27967,7 @@ int main(int argc, char** argv) {
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                         drive.d.pcie_num);
+        if (rounds > 0 && pcie_bal.on) pcie_bal.print_stats();
         if (rounds > 0 && ver.pcie_balance_on()) {
             const strata::core::PcieModel& pm = drive.d.pcie_model;
             std::printf("%-24s CPU %.0f us + %.0f an expert + %.0f a PCIe one, GPU %.0f us + %.0f a PCIe expert (the "

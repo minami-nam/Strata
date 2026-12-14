@@ -667,9 +667,18 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
     for (int i = 0; i < 2; ++i) {
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+#if !defined(__HIPCC__)
+        const int vh_s = (vh >> (4 * i)) << 4;
+        int comb;
+        asm("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(comb) : "r"(vil), "r"(vh_s), "r"(0x30303030));
+        const int vi = (comb + 0x60606060) ^ 0x80808080;
+        const float pf = __int_as_float(STRATA_DP4A(vi, u[i], 0) * sc + 0x4B400000) - 12582912.0f;
+        sumf += d8[i] * pf;
+#else
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = __vsubss4(vil | vih, 0x20202020);
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+#endif
     }
     return d * sumf;
 }
@@ -726,8 +735,10 @@ __device__ __forceinline__ float q6_q8_dot_fast(int vl, int vh, const int* __res
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
-        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = sub32_bytes(vil | vih);
+        const int vh_s = (vh >> (4 * i)) << 4;
+        int comb;
+        asm("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(comb) : "r"(vil), "r"(vh_s), "r"(0x30303030));
+        const int vi = sub32_bytes(comb);
         sumf += d8[i] * i2f_small(STRATA_DP4A(vi, u[i], 0) * scs[i] + kI2fMagic);
     }
     return d * sumf;
@@ -748,7 +759,12 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
         u[i] = reinterpret_cast<const int*>(x[bq8_offset + 2 * i].qs)[iqs % 8];
         d8[i] = __low2float(x[bq8_offset + 2 * i].ds);
     }
+#if !defined(__HIPCC__)
+    // q6_q8_dot_fast_cuda_impl: bit-exact to q6_q8_dot_impl (sub32_bytes + lop3.b32 + i2f_small)
+    return q6_q8_dot_fast(vl, vh, u, w->scales[scale_offset], w->scales[scale_offset + 4], float(w->d), d8);
+#else
     return q6_q8_dot_impl(vl, vh, u, w->scales + scale_offset, w->d, d8);
+#endif
 }
 
 // Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
